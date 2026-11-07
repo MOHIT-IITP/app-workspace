@@ -85,6 +85,19 @@ BarWidget {
     if (target !== ids[index]) root.focusWorkspace(target)
   }
 
+  property int windowRevision: 0
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(name, data) {
+      if (!name) return
+      var n = String(name).toLowerCase()
+      if (n.indexOf("window") !== -1 || n.indexOf("workspace") !== -1 || n.indexOf("open") !== -1 || n.indexOf("close") !== -1 || n.indexOf("move") !== -1) {
+        root.windowRevision++
+      }
+    }
+  }
+
   function addCandidate(candidates, name) {
     if (!name || typeof name !== "string") return
     var clean = name.trim()
@@ -118,18 +131,81 @@ BarWidget {
     if (!toplevel) return ""
     var candidates = []
 
-    if (toplevel.wayland && toplevel.wayland.appId) {
-      addCandidate(candidates, toplevel.wayland.appId)
+    var appId = (toplevel.wayland && toplevel.wayland.appId) ? String(toplevel.wayland.appId) : ""
+    var initialClass = (toplevel.lastIpcObject && toplevel.lastIpcObject["initialClass"]) ? String(toplevel.lastIpcObject["initialClass"]) : ""
+    var clientClass = (toplevel.lastIpcObject && toplevel.lastIpcObject["class"]) ? String(toplevel.lastIpcObject["class"]) : ""
+
+    if (appId) addCandidate(candidates, appId)
+    if (initialClass && initialClass !== appId) addCandidate(candidates, initialClass)
+    if (clientClass && clientClass !== appId && clientClass !== initialClass) addCandidate(candidates, clientClass)
+
+    // Check for webapps / PWAs (e.g. chrome-web.whatsapp.com__-Default)
+    var rawNames = [appId, initialClass, clientClass]
+    for (var r = 0; r < rawNames.length; r++) {
+      var raw = rawNames[r]
+      if (!raw) continue
+
+      var match = /chrome-([a-zA-Z0-9.-]+)__/.exec(raw)
+      if (match && match[1]) {
+        var domainParts = match[1].split(".")
+        for (var p = 0; p < domainParts.length; p++) {
+          var part = domainParts[p].toLowerCase()
+          if (part && part !== "com" && part !== "org" && part !== "net" && part !== "io" && part !== "app" && part !== "web") {
+            addCandidate(candidates, part)
+          }
+        }
+      }
+
+      if (raw.indexOf("chrome-") === 0 || raw.indexOf("google-chrome-") === 0) {
+        addCandidate(candidates, "google-chrome")
+      } else if (raw.indexOf("brave-") === 0) {
+        addCandidate(candidates, "brave-browser")
+      } else if (raw.indexOf("edge-") === 0 || raw.indexOf("msedge-") === 0) {
+        addCandidate(candidates, "microsoft-edge")
+      }
     }
 
-    if (toplevel.lastIpcObject) {
-      addCandidate(candidates, toplevel.lastIpcObject["initialClass"])
-      addCandidate(candidates, toplevel.lastIpcObject["class"])
+    // 1. DesktopEntries lookup (by startupClass, id, or name)
+    try {
+      if (typeof DesktopEntries !== "undefined" && DesktopEntries && DesktopEntries.applications && DesktopEntries.applications.values) {
+        var entries = DesktopEntries.applications.values
+        for (var e = 0; e < entries.length; e++) {
+          var entry = entries[e]
+          if (!entry) continue
+
+          var sClass = String(entry.startupClass || "")
+          var eId = String(entry.id || "")
+          var eName = String(entry.name || "").toLowerCase()
+
+          for (var c = 0; c < rawNames.length; c++) {
+            var target = rawNames[c]
+            if (!target) continue
+            var targetLower = target.toLowerCase()
+
+            if ((sClass && sClass === target) || (eId && (eId === target || eId.toLowerCase() === targetLower)) || (eName && eName === targetLower)) {
+              if (entry.icon) {
+                var entryIcon = String(entry.icon)
+                addCandidate(candidates, entryIcon)
+                if (entryIcon.indexOf("/") !== -1 || entryIcon.indexOf("file://") === 0) {
+                  return entryIcon.indexOf("file://") === 0 ? entryIcon : ("file://" + entryIcon)
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      // DesktopEntries lookup is optional
     }
 
+    // 2. Try candidates through AppLibrary and Quickshell iconPath
     for (var i = 0; i < candidates.length; i++) {
       var name = candidates[i]
       if (!name) continue
+
+      if (name.indexOf("/") !== -1 || name.indexOf("file://") === 0) {
+        return name.indexOf("file://") === 0 ? name : ("file://" + name)
+      }
 
       if (root.bar && root.bar.shell && root.bar.shell.appLibrary) {
         var libSrc = root.bar.shell.appLibrary.iconSource(name)
@@ -144,11 +220,15 @@ BarWidget {
       }
     }
 
+    // 3. Fallback: try first candidate or executable fallback
     if (candidates.length > 0 && candidates[0]) {
-      return Quickshell.iconPath(candidates[0], true)
+      var fallbackIcon = Quickshell.iconPath(candidates[0], true)
+      if (fallbackIcon && fallbackIcon.length > 0 && fallbackIcon !== "image://icon/") {
+        return fallbackIcon
+      }
     }
 
-    return ""
+    return Quickshell.iconPath("application-x-executable", true)
   }
 
   function titleForAddress(ws, address) {
@@ -162,27 +242,43 @@ BarWidget {
     return ""
   }
 
-  function workspaceAppList(ws) {
-    if (!ws || !ws.toplevels || !ws.toplevels.values) return []
-    var tls = ws.toplevels.values
+  function workspaceAppList(ws, wsId) {
     var list = []
     var seen = {}
 
-    for (var i = 0; i < tls.length; i++) {
-      var tl = tls[i]
-      if (!tl || !tl.address) continue
-      if (("mapped" in tl) && !tl.mapped) continue
+    function processTl(tl) {
+      if (!tl || !tl.address) return
+      if (tl.mapped === false) return
+      if (tl.lastIpcObject && tl.lastIpcObject.mapped === false) return
+
       var addr = String(tl.address)
-      if (seen[addr]) continue
+      if (seen[addr]) return
       seen[addr] = true
 
-      var iconPath = resolveIcon(tl)
-      if (!iconPath) continue
+      var iconPath = root.resolveIcon(tl)
+      if (!iconPath) {
+        iconPath = Quickshell.iconPath("application-x-executable", true)
+      }
 
       list.push({
         address: addr,
         icon: iconPath
       })
+    }
+
+    if (ws && ws.toplevels && ws.toplevels.values) {
+      var tls = ws.toplevels.values
+      for (var i = 0; i < tls.length; i++) processTl(tls[i])
+    }
+
+    if (Hyprland.toplevels && Hyprland.toplevels.values) {
+      var allTls = Hyprland.toplevels.values
+      for (var j = 0; j < allTls.length; j++) {
+        var t = allTls[j]
+        if (t && t.workspace && t.workspace.id === wsId) {
+          processTl(t)
+        }
+      }
     }
 
     list.sort(function(left, right) {
@@ -407,17 +503,19 @@ BarWidget {
     WidgetButton {
       id: wsBtn
       required property int modelData
+      clip: true
 
       readonly property var workspace: root.workspaceById(modelData)
       readonly property int toplevelsCount: workspace && workspace.toplevels && workspace.toplevels.values ? workspace.toplevels.values.length : 0
       readonly property bool occupied: workspace !== null && toplevelsCount > 0
       readonly property bool focused: root.activeWsId === modelData
 
-      // Bind directly to toplevelsCount and global toplevels so window addition/removal triggers immediate updates
+      // Bind directly to windowRevision, toplevelsCount and global toplevels so window addition/removal triggers immediate updates
       readonly property var rawAppList: {
+        var _rev = root.windowRevision
         var _local = toplevelsCount
         var _global = Hyprland.toplevels && Hyprland.toplevels.values ? Hyprland.toplevels.values.length : 0
-        return root.workspaceAppList(workspace)
+        return root.workspaceAppList(workspace, modelData)
       }
       property var appList: []
 
@@ -447,10 +545,10 @@ BarWidget {
       // Constant width for empty workspaces keeps layout rock-solid on workspace switch!
       fixedWidth: root.vertical
         ? (root.barSize - (root.framePaddingY * 2) - Style.space(6))
-        : (hasApps ? contentRow.implicitWidth + Style.space(18) : Style.space(18))
+        : (hasApps ? contentRow.implicitWidth + Style.space(16) : Style.space(18))
 
       fixedHeight: root.vertical
-        ? (hasApps ? Math.max(root.barSize - (root.framePaddingY * 2) - Style.space(6), contentCol.implicitHeight + Style.space(18)) : Style.space(18))
+        ? (hasApps ? Math.max(root.barSize - (root.framePaddingY * 2) - Style.space(6), contentCol.implicitHeight + Style.space(16)) : Style.space(18))
         : (root.barSize - (root.framePaddingY * 2) - Style.space(6))
 
       width: fixedWidth
@@ -555,7 +653,6 @@ BarWidget {
       }
 
       // Horizontal layout (for top / bottom bar)
-      // When hasApps, left-aligned at Style.space(8) with clipping so new apps reveal smoothly as width expands!
       Row {
         id: contentRow
         visible: !root.vertical
@@ -563,8 +660,6 @@ BarWidget {
         anchors.leftMargin: wsBtn.hasApps ? Style.space(8) : 0
         anchors.horizontalCenter: wsBtn.hasApps ? undefined : parent.horizontalCenter
         anchors.verticalCenter: parent.verticalCenter
-        width: wsBtn.hasApps ? Math.max(0, parent.width - Style.space(16)) : implicitWidth
-        clip: wsBtn.hasApps
         spacing: Style.space(5)
 
         Text {
@@ -623,8 +718,6 @@ BarWidget {
         anchors.topMargin: wsBtn.hasApps ? Style.space(8) : 0
         anchors.verticalCenter: wsBtn.hasApps ? undefined : parent.verticalCenter
         anchors.horizontalCenter: parent.horizontalCenter
-        height: wsBtn.hasApps ? Math.max(0, parent.height - Style.space(16)) : implicitHeight
-        clip: wsBtn.hasApps
         spacing: Style.space(4)
 
         Text {
