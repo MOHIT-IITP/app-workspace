@@ -170,8 +170,9 @@ BarWidget {
 
     for (var i = 0; i < tls.length; i++) {
       var tl = tls[i]
-      if (!tl) continue
-      var addr = String(tl.address || i)
+      if (!tl || !tl.address) continue
+      if (("mapped" in tl) && !tl.mapped) continue
+      var addr = String(tl.address)
       if (seen[addr]) continue
       seen[addr] = true
 
@@ -217,6 +218,22 @@ BarWidget {
     z: 0
 
     property bool ready: false
+    property int lastWsId: root.activeWsId
+    property bool wsSwitched: false
+
+    Connections {
+      target: root
+      function onActiveWsIdChanged() {
+        slidingReticle.wsSwitched = true
+        resetSwitchTimer.restart()
+      }
+    }
+
+    Timer {
+      id: resetSwitchTimer
+      interval: Style.duration(260)
+      onTriggered: slidingReticle.wsSwitched = false
+    }
 
     readonly property var targetBtn: root.buttonsMap[root.activeWsId]
 
@@ -235,11 +252,11 @@ BarWidget {
       NumberAnimation { duration: Style.duration(240); easing.type: Easing.OutCubic }
     }
     Behavior on width {
-      enabled: slidingReticle.ready
+      enabled: slidingReticle.ready && slidingReticle.wsSwitched
       NumberAnimation { duration: Style.duration(240); easing.type: Easing.OutCubic }
     }
     Behavior on height {
-      enabled: slidingReticle.ready
+      enabled: slidingReticle.ready && slidingReticle.wsSwitched
       NumberAnimation { duration: Style.duration(240); easing.type: Easing.OutCubic }
     }
 
@@ -392,9 +409,16 @@ BarWidget {
       required property int modelData
 
       readonly property var workspace: root.workspaceById(modelData)
-      readonly property bool occupied: workspace !== null && workspace.toplevels.values.length > 0
+      readonly property int toplevelsCount: workspace && workspace.toplevels && workspace.toplevels.values ? workspace.toplevels.values.length : 0
+      readonly property bool occupied: workspace !== null && toplevelsCount > 0
       readonly property bool focused: root.activeWsId === modelData
-      readonly property var rawAppList: root.workspaceAppList(workspace)
+
+      // Bind directly to toplevelsCount and global toplevels so window addition/removal triggers immediate updates
+      readonly property var rawAppList: {
+        var _local = toplevelsCount
+        var _global = Hyprland.toplevels && Hyprland.toplevels.values ? Hyprland.toplevels.values.length : 0
+        return root.workspaceAppList(workspace)
+      }
       property var appList: []
 
       onRawAppListChanged: {
@@ -477,43 +501,32 @@ BarWidget {
 
           readonly property bool isCurrent: root.activeAddress === modelData.address
 
-          // Smooth enter animation for newly added apps
-          opacity: 0
-          scale: 0.4
+          // Smooth enter scale animation for newly added apps
+          scale: 0.5
+          Component.onCompleted: scale = 1.0
 
-          Component.onCompleted: {
-            opacity = 1.0
-            scale = 1.0
-          }
-
-          Behavior on opacity {
-            NumberAnimation { duration: Style.duration(220) }
-          }
           Behavior on scale {
-            NumberAnimation { duration: Style.duration(240); easing.type: Easing.OutBack }
+            NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutBack }
           }
 
           Image {
-            id: rawIcon
+            id: appIcon
             anchors.fill: parent
             source: modelData.icon
             sourceSize.width: Math.round(width * Screen.devicePixelRatio)
             sourceSize.height: Math.round(height * Screen.devicePixelRatio)
             fillMode: Image.PreserveAspectFit
             smooth: true
-            visible: false
-          }
-
-          MultiEffect {
-            anchors.fill: rawIcon
-            source: rawIcon
-            visible: rawIcon.status === Image.Ready
-            colorization: 1.0
-            colorizationColor: root.bar ? root.bar.barForeground : "#ffffff"
             opacity: iconSlot.isCurrent ? 1.0 : (appMouse.containsMouse ? 0.95 : (wsBtn.focused ? 0.75 : 0.55))
 
             Behavior on opacity {
               NumberAnimation { duration: Style.duration(140) }
+            }
+
+            layer.enabled: true
+            layer.effect: MultiEffect {
+              colorization: 1.0
+              colorizationColor: root.bar ? root.bar.barForeground : "#ffffff"
             }
           }
 
@@ -584,7 +597,7 @@ BarWidget {
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Math.min(Style.font.body, 12)
           renderType: Text.NativeRendering
-          opacity: wsBtn.focused ? 0.35 : 0.2
+          opacity: wsBtn.focused ? 0.6 : 0.35
           anchors.verticalCenter: parent.verticalCenter
 
           Behavior on color {
@@ -644,7 +657,7 @@ BarWidget {
           implicitWidth: Style.space(8)
           implicitHeight: 1
           color: root.bar ? root.bar.barForeground : Commons.Color.foreground
-          opacity: wsBtn.focused ? 0.35 : 0.2
+          opacity: wsBtn.focused ? 0.6 : 0.35
           anchors.horizontalCenter: parent.horizontalCenter
 
           Behavior on color {
