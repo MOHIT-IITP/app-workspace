@@ -656,11 +656,14 @@ BarWidget {
       Row {
         id: contentRow
         visible: !root.vertical
-        anchors.left: wsBtn.hasApps ? parent.left : undefined
-        anchors.leftMargin: wsBtn.hasApps ? Style.space(8) : 0
-        anchors.horizontalCenter: wsBtn.hasApps ? undefined : parent.horizontalCenter
+        x: wsBtn.hasApps ? Style.space(8) : Math.round((wsBtn.fixedWidth - wsLabelRow.implicitWidth) / 2)
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(5)
+
+        Behavior on x {
+          enabled: slidingReticle.ready
+          NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+        }
 
         Text {
           id: wsLabelRow
@@ -714,11 +717,14 @@ BarWidget {
       Column {
         id: contentCol
         visible: root.vertical
-        anchors.top: wsBtn.hasApps ? parent.top : undefined
-        anchors.topMargin: wsBtn.hasApps ? Style.space(8) : 0
-        anchors.verticalCenter: wsBtn.hasApps ? undefined : parent.verticalCenter
+        y: wsBtn.hasApps ? Style.space(8) : Math.round((wsBtn.fixedHeight - wsLabelCol.implicitHeight) / 2)
         anchors.horizontalCenter: parent.horizontalCenter
         spacing: Style.space(4)
+
+        Behavior on y {
+          enabled: slidingReticle.ready
+          NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+        }
 
         Text {
           id: wsLabelCol
